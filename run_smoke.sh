@@ -14,3 +14,5 @@ python -m speech.ctc_lm --selftest --out results/smoke/ctc
 # Day 3: LocalAgreement and the clock on the mock recogniser, then our deployed system on 2 utterances fed in real time
 python -m speech.streaming_sim --selftest
 python -m asr_demo.replay --librispeech data/LibriSpeech --n 2 --realtime --backends reference/fastconformer-114M-int8 --jsonl results/smoke/replay.jsonl
+# Final: the noise limits study (D7) on 1 utterance, our deployed system only
+python -m speech.limits_noise --librispeech data/LibriSpeech --n 1 --backends reference/fastconformer-114M-int8 --out results/smoke/limits_noise --jsonl results/smoke/limits.jsonl

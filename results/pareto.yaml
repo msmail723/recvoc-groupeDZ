@@ -8,6 +8,8 @@ claimed_front: [reference/fastconformer-114M-int8, student/w2v2-960h+3gram, stud
 chosen: reference/fastconformer-114M-int8       # best WER under the budget, lowest commit lag
 
 # History
+# final: unchanged, the d3 deployment front above is our main front; the final limits study (DECISIONS.md D7,
+#        results/figures/limits_noise.png) confirms the choice in white noise. Day-1 beam pruning: D6.
 # d2: quality=wer/min, cost=lat_p90_ms/min, budget=1000 ms, front=[facebook/wav2vec2-base-960h, openai/whisper-small.en],
 #     chosen=facebook/wav2vec2-base-960h (DECISIONS.md D3)
 # d1: quality=acc/max, cost=lat_ms/min, budget=300 ms, front=[S2M1, S2M2, S2M4, S5M4], chosen=S5M4 (DECISIONS.md D1)
