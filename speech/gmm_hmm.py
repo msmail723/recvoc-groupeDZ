@@ -178,7 +178,8 @@ def recognise_isolated(wm: WordModels, feats: np.ndarray, vocab: list[str]) -> s
 # --------------------------------------------------------------------------- #
 class WordLoopDecoder:
     def __init__(self, wm: WordModels, vocab: list[str], bigram: dict | None = None,
-                 lm_weight: float = 1.0, word_penalty: float = 0.0, exit_logp: float = np.log(0.5)):
+                 lm_weight: float = 1.0, word_penalty: float = 0.0, exit_logp: float = np.log(0.5),
+                 beam: float = np.inf, n_beam: int | None = None):
         self.vocab = vocab
         self.wm = wm
         self.offsets, self.sizes = {}, {}
@@ -195,7 +196,28 @@ class WordLoopDecoder:
             bigram = {u: {v: 1.0 / V for v in vocab} for u in ["<s>"] + vocab}
         self.bigram = bigram
         self.lm_weight, self.word_penalty, self.exit_logp = lm_weight, word_penalty, exit_logp
+        self.beam, self.n_beam = beam, n_beam
+        self.finals = np.array([self.offsets[w] + self.sizes[w] - 1 for w in vocab])
+        self.n_active: list[int] = []  # filled by prune(): number of states kept at each frame
+        self.final_score = -np.inf  # filled by prune(): best word-final score at the last frame pruned
         self._build()
+
+    def prune(self, delta: np.ndarray) -> np.ndarray:
+        """Beam pruning (provided). Call it on delta at EVERY frame, right after computing it, and continue
+        with what it returns. Score beam: keep s iff delta[s] >= max(delta) - self.beam. Top-N beam: keep the
+        self.n_beam best states. Pruned states get -inf. With the defaults (beam=inf, n_beam=None) it changes
+        nothing, so exact Viterbi is the default. It also records the cost (self.n_active, one entry per frame)
+        and self.final_score, so that run_classical_baseline --part beam can measure search errors."""
+        if np.isfinite(self.beam):
+            delta = np.where(delta >= delta.max() - self.beam, delta, -np.inf)
+        if self.n_beam is not None and self.n_beam < len(delta):
+            keep = np.argpartition(-delta, self.n_beam - 1)[:self.n_beam]
+            kept = np.full_like(delta, -np.inf)
+            kept[keep] = delta[keep]
+            delta = kept
+        self.n_active.append(int(np.isfinite(delta).sum()))
+        self.final_score = float(delta[self.finals].max())
+        return delta
 
     def _lm(self, u, v):
         return self.lm_weight * np.log(max(self.bigram[u].get(v, 1e-12), 1e-12)) + self.word_penalty
@@ -249,33 +271,37 @@ class WordLoopDecoder:
         return self.decode_emissions(self.emissions(feats), drop)
 
     def decode_emissions(self, B: np.ndarray, drop: tuple = ("sil",)) -> list[str]:
-        """Viterbi on precomputed emissions (lets you sweep LM weights without recomputing GMMs)."""
+        """Viterbi on precomputed emissions (lets you sweep LM weights without recomputing GMMs).
+        Pass delta through self.prune() at every frame (t = 0 included): the beam options then work, and the
+        default (no beam) is exact Viterbi. If every word-final state was pruned at the last frame, end in the
+        best surviving state instead."""
         T, S = B.shape
-        # delta[j] = meilleur score d'un chemin qui arrive dans l'état j à la trame courante
-        # psi[t, j] = d'où venait ce meilleur chemin (la "flèche" pour remonter à la fin)
+        # delta[j] = best score of a path that reaches state j at the current frame
+        # psi[t, j] = where that best path came from (the back-pointer used to backtrack at the end)
         psi = np.zeros((T, S), dtype=np.int64)
 
-        # Trame 0 : score de départ + ressemblance de la trame 0 avec chaque état
-        delta = self.log_start + B[0]
+        # Frame 0: start score + how well frame 0 matches each state, then beam pruning
+        delta = self.prune(self.log_start + B[0])
 
-        # Trames suivantes : le tableau du cours, colonne par colonne
+        # Next frames: fill the trellis column by column
         for t in range(1, T):
-            # cand[i, j] = score si on était en i à t-1 et qu'on passe en j
+            # cand[i, j] = score if we were in i at t-1 and move to j
             cand = delta[:, None] + self.logA
-            psi[t] = np.argmax(cand, axis=0)                     # meilleur état précédent pour chaque j
-            delta = cand[psi[t], np.arange(S)] + B[t]            # meilleur score + ressemblance de la trame t
+            psi[t] = np.argmax(cand, axis=0)                     # best previous state for each j
+            delta = cand[psi[t], np.arange(S)] + B[t]            # best score + match of frame t
+            delta = self.prune(delta)                            # beam pruning (no-op by default)
 
-        # Fin : on doit finir dans le dernier état d'un mot
+        # End: finish in the last state of a word; if the beam pruned all of them, take the best surviving state
         end_scores = np.where(self.is_final, delta, -np.inf)
-        state = int(np.argmax(end_scores))
+        state = int(np.argmax(end_scores)) if np.isfinite(end_scores).any() else int(np.argmax(delta))
 
-        # Remonter les flèches de la dernière trame à la première
+        # Backtrack the pointers from the last frame to the first
         path = np.empty(T, dtype=np.int64)
         path[-1] = state
         for t in range(T - 1, 0, -1):
             path[t - 1] = psi[t, path[t]]
 
-        # Lire les mots : un nouveau mot commence à t=0 et à chaque transition d'entrée
+        # Read the words: a new word starts at t=0 and at every entry transition
         words = [self.word_of_state[path[0]]]
         for t in range(1, T):
             if self.is_entry[path[t - 1], path[t]]:
@@ -288,34 +314,39 @@ class WordLoopDecoder:
 # --------------------------------------------------------------------------- #
 def train_bigram(sentences: list[list[str]], vocab: list[str], k: float = 0.1,
                  sil_token: str | None = "sil", p_sil: float = 0.15) -> dict:
-    """Bigram add-k : P(v|u) = (count(u v) + k) / (count(u) + k|V|), avec <s> comme mot précédent du 1er mot.
-    Silence : il peut apparaître après n'importe quel mot avec la proba fixe p_sil (les mots se partagent
-    le reste, 1 - p_sil). Le silence ne fait pas partie du texte : après un silence on ne sait plus quel
-    était le mot précédent, donc la ligne 'sil' utilise la distribution unigramme (fréquence de chaque mot)."""
+    """Add-k bigram LM over `vocab`, as nested dicts: lm[u][v] = P(v | u), every row sums to 1.
+
+    1. Counts: c(u, v) = k + #(u v) for u in ["<s>"] + vocab and v in vocab, with "<s>" before each
+       sentence (there is no end-of-sentence token). P(v | u) = c(u, v) / sum_v' c(u, v').
+    2. Only if sil_token is not None (the decoder's silence word):
+       - every row u (including "<s>") becomes (1 - p_sil) * P(v | u) for v in vocab, plus
+         lm[u][sil_token] = p_sil;
+       - a new row lm[sil_token]: P(v | sil) = (1 - 1e-6) * c(v) / sum_v' c(v') with
+         c(v) = sum_u c(u, v) (smoothed unigram: a silence forgets the history), and
+         P(sil | sil) = 1e-6.
+    """
     from collections import Counter
-    V = len(vocab)
-    pair = Counter()      # pair[(u, v)] = nombre de fois où v suit u
-    hist = Counter()      # hist[u] = nombre de fois où u est suivi d'un mot
-    uni = Counter()       # uni[v] = nombre de fois où v apparaît
+    histories = ["<s>"] + list(vocab)
+    pair = Counter()  # pair[(u, v)] = #(u v), number of times v follows u
     for s in sentences:
         prev = "<s>"
         for w in s:
             pair[(prev, w)] += 1
-            hist[prev] += 1
-            uni[w] += 1
             prev = w
 
-    def addk_row(u):  # distribution add-k P(.|u) sur les mots du vocabulaire (somme = 1)
-        return {v: (pair[(u, v)] + k) / (hist[u] + k * V) for v in vocab}
-
-    rows = {u: addk_row(u) for u in ["<s>"] + list(vocab)}
+    # 1. smoothed counts c(u, v) = k + #(u v), then one add-k distribution per history u
+    c = {u: {v: k + pair[(u, v)] for v in vocab} for u in histories}
+    rows = {u: {v: c[u][v] / sum(c[u].values()) for v in vocab} for u in histories}
     if sil_token is None:
         return rows
 
-    n_uni = sum(uni.values())
-    rows[sil_token] = {v: (uni[v] + k) / (n_uni + k * V) for v in vocab}  # après un silence : unigramme
-    for u, row in rows.items():
-        for v in vocab:
-            row[v] *= 1 - p_sil          # les mots se partagent 1 - p_sil
-        row[sil_token] = p_sil           # le silence prend p_sil  -> la ligne somme toujours à 1
+    # 2a. every row keeps p_sil for the silence; the words share 1 - p_sil
+    for u in histories:
+        rows[u] = {v: (1 - p_sil) * p for v, p in rows[u].items()}
+        rows[u][sil_token] = p_sil
+    # 2b. after a silence the history is forgotten: smoothed unigram c(v) = sum_u c(u, v); P(sil | sil) = 1e-6
+    c_uni = {v: sum(c[u][v] for u in histories) for v in vocab}
+    total = sum(c_uni.values())
+    rows[sil_token] = {v: (1 - 1e-6) * c_uni[v] / total for v in vocab}
+    rows[sil_token][sil_token] = 1e-6
     return rows
