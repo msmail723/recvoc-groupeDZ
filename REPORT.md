@@ -86,7 +86,7 @@ text)?
   which costs no extra state. Matched domain: 25.7 % → 9.4 % at 20 dB, 45.0 % → 18.6 % at 15 dB; mismatched domain
   with λ = 64: 1.7 % → 8.1 % clean. **D2: λ ≈ 16-32**, β tuned on dev.
 - Beam pruning: on clean speech, Ω = 300 keeps 25.5 active states per frame instead of 52.6 with no search error;
-  at 15 dB, Ω = 400 is needed (45.6 states). **D6: Ω = 400**, lossless in both conditions; with only 55 states,
+  at 15 dB, Ω = 400 is needed (45.6 states). **D6: Ω = 400**, lossless in both conditions; with only 53 states,
   pruning saves no time in our implementation (8.2 ms per utterance exact, 9.4-11.9 ms pruned, two outliers aside).
 
 **Day 2** (`results/figures/asr_bench.png`, `ctc_lm_wav2vec2-base-100h.png`), batch 1:
@@ -169,7 +169,7 @@ the zipformer with 1 s of leading silence; they can be compared with the referen
 - One machine, CPU only: the cloudtop is not a laptop (the fastconformer waits 43 ms on the instructor's Mac, 205 ms
   on our cloudtop), no GPU tested, 1 run per configuration.
 - English only: a French test sentence gives 100 % errors; our accents and microphones were tested on 5 sentences.
-- Beam pruning (D6) was measured on a 55-state task, where it saves no time: its benefit at large vocabulary is
+- Beam pruning (D6) was measured on a 53-state task, where it saves no time: its benefit at large vocabulary is
   argued, not measured.
 
 ## Reproducibility
